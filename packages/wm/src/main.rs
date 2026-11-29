@@ -20,23 +20,26 @@ use tracing_subscriber::{
   fmt::{self, writer::MakeWriterExt},
   layer::SubscriberExt,
 };
-use wm_common::{AppCommand, InvokeCommand, Verbosity, WmEvent};
+use wm_common::{
+  AppCommand, InvokeCommand, InvokeFocusCommand, Verbosity, WmEvent,
+};
 #[cfg(target_os = "macos")]
 use wm_platform::DispatcherExtMacOs;
 use wm_platform::{
-  Dispatcher, DisplayListener, EventLoop, KeybindingListener,
+  Dispatcher, DisplayListener, EventLoop, KeybindingListener, MenuBar,
   MouseEventKind, MouseListener, PlatformEvent, SingleInstance,
   WindowListener,
 };
 
 use crate::{
-  ipc_server::IpcServer, sys_tray::SystemTray, user_config::UserConfig,
-  wm::WindowManager,
+  ipc_server::IpcServer, menu_bar::menu_bar_workspaces,
+  sys_tray::SystemTray, user_config::UserConfig, wm::WindowManager,
 };
 
 mod commands;
 mod events;
 mod ipc_server;
+mod menu_bar;
 mod models;
 mod pending_sync;
 mod sys_tray;
@@ -128,6 +131,9 @@ async fn start_wm(
 
   let mut wm = WindowManager::new(&mut config, dispatcher.clone())?;
 
+  // Show active workspaces in the menu bar (macOS-only).
+  let mut menu_bar = MenuBar::new(dispatcher)?;
+
   let mut ipc_server = IpcServer::start().await?;
 
   // On Windows, start watcher process for restoring hidden windows on
@@ -202,6 +208,20 @@ async fn start_wm(
   let mut pending_display_change = false;
 
   loop {
+    // Update the menu bar before each wait, so that it shows the initial
+    // state and the result of every handled event. Unchanged items are a
+    // no-op.
+    let menu_bar_items =
+      if config.value.general.show_workspaces_in_menu_bar {
+        menu_bar_workspaces(&wm.state)
+      } else {
+        Vec::new()
+      };
+
+    if let Err(err) = menu_bar.set_items(menu_bar_items) {
+      tracing::warn!("Failed to update menu bar: {}", err);
+    }
+
     let res = tokio::select! {
       _ = signal::ctrl_c() => {
         tracing::info!("Received SIGINT signal.");
@@ -352,6 +372,16 @@ async fn start_wm(
       Some(()) = tray.config_reload_rx.recv() => {
         wm.process_commands(
           &vec![InvokeCommand::WmReloadConfig],
+          None,
+          &mut config,
+        ).map(|_| ())
+      },
+      Some(workspace_name) = menu_bar.next_click() => {
+        wm.process_commands(
+          &vec![InvokeCommand::Focus(InvokeFocusCommand {
+            workspace: Some(workspace_name),
+            ..Default::default()
+          })],
           None,
           &mut config,
         ).map(|_| ())

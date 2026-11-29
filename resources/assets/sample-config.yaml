@@ -11,6 +11,9 @@ general:
   # Commands to run after the WM config is reloaded.
   config_reload_commands: []
 
+  # Whether to show active workspaces in the menu bar (macOS-only).
+  show_workspaces_in_menu_bar: true
+
   # Whether to automatically focus windows underneath the cursor.
   focus_follows_cursor: false
 
