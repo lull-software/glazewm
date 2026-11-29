@@ -148,6 +148,7 @@ pub struct MonitorGapOverride {
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(default, rename_all(serialize = "camelCase"))]
+#[allow(clippy::struct_excessive_bools)]
 pub struct GeneralConfig {
   /// Config for automatically moving the cursor.
   pub cursor_jump: CursorJumpConfig,
@@ -175,6 +176,10 @@ pub struct GeneralConfig {
 
   /// Affects which windows get shown in the native Windows taskbar.
   pub show_all_in_taskbar: bool,
+
+  /// Whether to show active workspaces in the macOS menu bar. Has no
+  /// effect on Windows.
+  pub show_workspaces_in_menu_bar: bool,
 }
 
 impl Default for GeneralConfig {
@@ -197,6 +202,7 @@ impl Default for GeneralConfig {
         }
       },
       show_all_in_taskbar: false,
+      show_workspaces_in_menu_bar: true,
     }
   }
 }

@@ -15,6 +15,52 @@ use crate::{
 const SAMPLE_CONFIG: &str =
   include_str!("../../../resources/assets/sample-config.yaml");
 
+/// Zebar lines in the sample config, paired with their replacements for a
+/// standalone macOS install. Each entry is a single line, so the match
+/// does not depend on line endings.
+const MACOS_SAMPLE_CONFIG_REPLACEMENTS: [(&str, &str); 4] = [
+  (
+    "# Example: The below command launches Zebar.",
+    "# Example: `['shell-exec zebar']` launches Zebar.",
+  ),
+  (
+    "startup_commands: ['shell-exec zebar']",
+    "startup_commands: []",
+  ),
+  (
+    "# Example: The below command kills Zebar.",
+    "# Example: `['shell-exec pkill zebar']` kills Zebar.",
+  ),
+  (
+    "shutdown_commands: ['shell-exec taskkill /IM zebar.exe /F']",
+    "shutdown_commands: []",
+  ),
+];
+
+/// Returns the sample config for the current platform.
+///
+/// # Platform-specific
+///
+/// - macOS: Does not launch or kill Zebar, so a fresh install runs
+///   standalone without an error dialog on startup.
+fn sample_config() -> String {
+  if cfg!(target_os = "macos") {
+    macos_sample_config()
+  } else {
+    SAMPLE_CONFIG.to_string()
+  }
+}
+
+/// Returns the sample config without the Zebar startup and shutdown
+/// commands.
+fn macos_sample_config() -> String {
+  MACOS_SAMPLE_CONFIG_REPLACEMENTS
+    .iter()
+    .fold(SAMPLE_CONFIG.to_string(), |config, (from, to)| {
+      config.replace(from, to)
+    })
+}
+
 #[derive(Debug)]
 pub struct UserConfig {
   /// Path to the user config file.
@@ -86,7 +132,7 @@ impl UserConfig {
       format!("Unable to create directory {}.", config_path.display())
     })?;
 
-    fs::write(config_path, SAMPLE_CONFIG).with_context(|| {
+    fs::write(config_path, sample_config()).with_context(|| {
       format!("Unable to write to {}.", config_path.display())
     })?;
 
@@ -376,5 +422,26 @@ impl UserConfig {
         true
       }
     })
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn macos_sample_config_has_no_startup_or_shutdown_commands() {
+    for (from, _) in MACOS_SAMPLE_CONFIG_REPLACEMENTS {
+      assert!(
+        SAMPLE_CONFIG.contains(from),
+        "Sample config lacks {from:?}."
+      );
+    }
+
+    let config: ParsedConfig =
+      serde_yaml::from_str(&macos_sample_config()).unwrap();
+
+    assert_eq!(config.general.startup_commands, [] as [InvokeCommand; 0]);
+    assert_eq!(config.general.shutdown_commands, [] as [InvokeCommand; 0]);
   }
 }
