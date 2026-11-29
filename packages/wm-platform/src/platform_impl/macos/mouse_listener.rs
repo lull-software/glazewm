@@ -13,6 +13,7 @@ use objc2_core_graphics::{
 };
 use tokio::sync::mpsc;
 
+use super::event_tap::EventTapHandle;
 use crate::{
   mouse_listener::MouseEventKind,
   platform_event::{MouseButton, MouseEvent, PressedButtons},
@@ -23,19 +24,32 @@ use crate::{
 struct CallbackData {
   event_tx: mpsc::UnboundedSender<MouseEvent>,
 
+  /// Handle used to re-enable the event tap from its callback.
+  event_tap: EventTapHandle,
+
   /// Pressed button state tracked from events.
   pressed_buttons: PressedButtons,
 
   /// Timestamp of the last emitted `Move` event for throttling.
   last_move_emission: Option<Instant>,
+
+  /// Whether `Move` events are forwarded. Drag events are always tapped
+  /// to keep the dragged window's border in step.
+  emit_moves: bool,
 }
 
 impl CallbackData {
-  fn new(event_tx: mpsc::UnboundedSender<MouseEvent>) -> Self {
+  /// Creates callback state for the given enabled event kinds.
+  fn new(
+    event_tx: mpsc::UnboundedSender<MouseEvent>,
+    enabled_events: &[MouseEventKind],
+  ) -> Self {
     Self {
       event_tx,
+      event_tap: EventTapHandle::default(),
       pressed_buttons: PressedButtons::default(),
       last_move_emission: None,
+      emit_moves: enabled_events.contains(&MouseEventKind::Move),
     }
   }
 }
@@ -61,7 +75,8 @@ impl MouseListener {
     dispatcher: &Dispatcher,
   ) -> crate::Result<Self> {
     let callback_data_ptr = {
-      let data = Box::new(CallbackData::new(event_tx.clone()));
+      let data =
+        Box::new(CallbackData::new(event_tx.clone(), enabled_events));
       Box::into_raw(data) as usize
     };
 
@@ -105,7 +120,8 @@ impl MouseListener {
     let _ = self.terminate();
 
     let callback_data_ptr = {
-      let data = Box::new(CallbackData::new(self.event_tx.clone()));
+      let data =
+        Box::new(CallbackData::new(self.event_tx.clone(), enabled_events));
       Box::into_raw(data) as usize
     };
 
@@ -160,7 +176,10 @@ impl MouseListener {
       CGEvent::tap_create(
         CGEventTapLocation::AnnotatedSessionEventTap,
         CGEventTapPlacement::HeadInsertEventTap,
-        CGEventTapOptions::Default,
+        // Mouse events are only observed. An active tap holds every drag
+        // event until the callback returns, so a busy thread stalls and
+        // cancels native window resizes.
+        CGEventTapOptions::ListenOnly,
         mask,
         Some(Self::mouse_event_callback),
         callback_data_ptr as *mut c_void,
@@ -171,6 +190,12 @@ impl MouseListener {
         )
       })
     }?;
+
+    // Make the event tap available to its callback before registering the
+    // run loop source, which is when callbacks can start being delivered.
+    let callback_data =
+      unsafe { &mut *(callback_data_ptr as *mut CallbackData) };
+    callback_data.event_tap.set(&tap_port, dispatcher);
 
     let loop_source =
       CFMachPort::new_run_loop_source(None, Some(&tap_port), 0)
@@ -214,6 +239,9 @@ impl MouseListener {
         }
         MouseEventKind::LeftButtonUp => {
           mask |= 1u64 << u64::from(CGEventType::LeftMouseUp.0);
+          // Drag events let the dragged window's border follow the cursor
+          // without waiting for queued accessibility events.
+          mask |= 1u64 << u64::from(CGEventType::LeftMouseDragged.0);
         }
         MouseEventKind::RightButtonUp => {
           mask |= 1u64 << u64::from(CGEventType::RightMouseUp.0);
@@ -237,6 +265,14 @@ impl MouseListener {
     }
 
     let data = unsafe { &mut *user_info.cast::<CallbackData>() };
+
+    if data.event_tap.reenable_if_disabled(cg_event_type) {
+      return unsafe { cg_event.as_mut() };
+    }
+
+    if cg_event_type == CGEventType::LeftMouseDragged {
+      super::follow_drag_border();
+    }
 
     // Map a `CGEventType` to a `MouseEventKind`.
     let event_kind = match cg_event_type {
@@ -282,6 +318,7 @@ impl MouseListener {
     // each emission. State change events (button down/up) always get
     // emitted.
     let should_emit = match event_kind {
+      MouseEventKind::Move if !data.emit_moves => false,
       MouseEventKind::Move => {
         let has_elapsed_throttle =
           data.last_move_emission.is_none_or(|timestamp| {

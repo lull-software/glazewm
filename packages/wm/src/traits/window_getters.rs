@@ -60,6 +60,8 @@ pub trait WindowGetters: CommonGetters {
 
   fn native(&self) -> Ref<'_, NativeWindow>;
 
+  fn set_native(&self, native: NativeWindow);
+
   fn border_delta(&self) -> RectDelta;
 
   fn set_border_delta(&self, border_delta: RectDelta);
@@ -197,6 +199,10 @@ macro_rules! impl_window_getters {
         Ref::map(self.0.borrow(), |inner| &inner.native)
       }
 
+      fn set_native(&self, native: NativeWindow) {
+        self.0.borrow_mut().native = native;
+      }
+
       fn border_delta(&self) -> RectDelta {
         self.0.borrow().border_delta.clone()
       }
@@ -263,6 +269,11 @@ macro_rules! impl_window_getters {
       }
 
       fn set_active_drag(&self, active_drag: Option<ActiveDrag>) {
+        #[cfg(target_os = "macos")]
+        wm_platform::macos_set_drag_border_window(
+          &self.native(),
+          active_drag.is_some(),
+        );
         self.0.borrow_mut().active_drag = active_drag;
       }
 

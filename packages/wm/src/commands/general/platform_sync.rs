@@ -1,12 +1,16 @@
 use anyhow::Context;
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", target_os = "macos"))]
 use wm_common::WindowEffectConfig;
 use wm_common::{
-  CursorJumpTrigger, DisplayState, HideCorner, HideMethod, UniqueExt,
-  WindowState, WmEvent,
+  ActiveDragOperation, CursorJumpTrigger, DisplayState, HideCorner,
+  HideMethod, UniqueExt, WindowState, WmEvent,
 };
+#[cfg(target_os = "macos")]
+use wm_platform::NativeWindowExtMacOs;
 #[cfg(target_os = "windows")]
 use wm_platform::NativeWindowWindowsExt;
+#[cfg(target_os = "macos")]
+use wm_platform::{macos_remove_border, macos_update_border_position};
 #[cfg(target_os = "windows")]
 use wm_platform::{CornerStyle, OpacityValue};
 use wm_platform::{Rect, WindowZOrder};
@@ -176,6 +180,30 @@ fn redraw_containers(
   config: &UserConfig,
 ) -> anyhow::Result<()> {
   let windows_to_redraw = state.windows_to_redraw();
+  // Fitting a fixed dimension can change every tile in its workspace.
+  let redraw_workspaces = windows_to_redraw
+    .iter()
+    .filter_map(|window| {
+      window.workspace().map(|workspace| workspace.id())
+    })
+    .collect::<Vec<_>>();
+  let windows_to_redraw = state
+    .windows()
+    .into_iter()
+    // Setting the frame of a window under a live resize fights the user.
+    .filter(|window| {
+      !window.active_drag().is_some_and(|drag| {
+        drag.operation == Some(ActiveDragOperation::Resize)
+      })
+    })
+    .filter(|window| {
+      windows_to_redraw.contains(window)
+        || (window.state() == WindowState::Tiling
+          && window.workspace().is_some_and(|workspace| {
+            redraw_workspaces.contains(&workspace.id())
+          }))
+    })
+    .collect::<Vec<_>>();
   let windows_to_bring_to_front =
     windows_to_bring_to_front(focused_container, state)?;
 
@@ -207,134 +235,198 @@ fn redraw_containers(
   // Get monitors by their optimal hide corner.
   let monitors_by_hide_corner = state.monitors_by_hide_corner();
 
-  for window in windows_to_update.iter().rev() {
-    let should_bring_to_front = windows_to_bring_to_front.contains(window);
+  #[cfg(target_os = "macos")]
+  let mut has_hiding_transition = false;
+  #[cfg(target_os = "macos")]
+  let mut has_showing_transition = false;
 
-    let workspace =
-      window.workspace().context("Window has no workspace.")?;
+  // A native resize may reveal a fixed dimension. Recompute affected tiles
+  // in the same sync so earlier siblings and borders also use the fitted
+  // layout. Detection is cached and there are only two dimensions to
+  // learn.
+  for _ in 0..3 {
+    let mut fixed_size_changed = false;
+    for window in windows_to_update.iter().rev() {
+      let previous_fixed_size = window.native_properties().fixed_size;
+      let should_bring_to_front =
+        windows_to_bring_to_front.contains(window);
 
-    let monitor = window.monitor().context("No monitor.")?;
-    let hide_corner = monitors_by_hide_corner
-      .iter()
-      .find(|(m, _)| m.id() == monitor.id())
-      .map(|(_, hide_corner)| hide_corner)
-      .context("Monitor not found in hide corner map.")?;
+      let workspace =
+        window.workspace().context("Window has no workspace.")?;
 
-    // Whether the window should be shown above all other windows.
-    let z_order = match window.state() {
-      WindowState::Floating(config) if config.shown_on_top => {
-        WindowZOrder::TopMost
-      }
-      WindowState::Fullscreen(config) if config.shown_on_top => {
-        WindowZOrder::TopMost
-      }
-      _ if should_bring_to_front => {
-        let focused_descendant = workspace
-          .descendant_focus_order()
-          .next()
-          .and_then(|container| container.as_window_container().ok());
+      let monitor = window.monitor().context("No monitor.")?;
+      let hide_corner = monitors_by_hide_corner
+        .iter()
+        .find(|(m, _)| m.id() == monitor.id())
+        .map(|(_, hide_corner)| hide_corner)
+        .context("Monitor not found in hide corner map.")?;
 
-        if let Some(focused_descendant) = focused_descendant {
-          if window.id() == focused_descendant.id() {
-            WindowZOrder::Normal
+      // Whether the window should be shown above all other windows.
+      let z_order = match window.state() {
+        WindowState::Floating(config) if config.shown_on_top => {
+          WindowZOrder::TopMost
+        }
+        WindowState::Fullscreen(config) if config.shown_on_top => {
+          WindowZOrder::TopMost
+        }
+        _ if should_bring_to_front => {
+          let focused_descendant = workspace
+            .descendant_focus_order()
+            .next()
+            .and_then(|container| container.as_window_container().ok());
+
+          if let Some(focused_descendant) = focused_descendant {
+            if window.id() == focused_descendant.id() {
+              WindowZOrder::Normal
+            } else {
+              WindowZOrder::AfterWindow(focused_descendant.native().id())
+            }
           } else {
-            WindowZOrder::AfterWindow(focused_descendant.native().id())
+            WindowZOrder::Normal
           }
-        } else {
-          WindowZOrder::Normal
+        }
+        _ => WindowZOrder::Normal,
+      };
+
+      // Set the z-order of the window.
+      //
+      // NOTE: macOS doesn't have a robust public API for setting the
+      // z-order of a window. See `NativeWindow::raise` for more
+      // details.
+      #[cfg(target_os = "windows")]
+      if should_bring_to_front && !windows_to_redraw.contains(window) {
+        tracing::info!("Updating window z-order: {window}");
+
+        if let Err(err) = window.native().set_z_order(&z_order) {
+          tracing::warn!("Failed to set window z-order: {}", err);
         }
       }
-      _ => WindowZOrder::Normal,
-    };
 
-    // Set the z-order of the window.
-    //
-    // NOTE: macOS doesn't have a robust public API for setting the z-order
-    // of a window. See `NativeWindow::raise` for more details.
-    #[cfg(target_os = "windows")]
-    if should_bring_to_front && !windows_to_redraw.contains(window) {
-      tracing::info!("Updating window z-order: {window}");
-
-      if let Err(err) = window.native().set_z_order(&z_order) {
-        tracing::warn!("Failed to set window z-order: {}", err);
+      // Skip updating the window's position if it only required a z-order
+      // change.
+      if !windows_to_redraw.contains(window) {
+        continue;
       }
-    }
 
-    // Skip updating the window's position if it only required a z-order
-    // change.
-    if !windows_to_redraw.contains(window) {
-      continue;
-    }
+      // Transition display state depending on whether window will be
+      // shown or hidden.
+      #[cfg(target_os = "macos")]
+      let prev_display_state = window.display_state();
 
-    // Transition display state depending on whether window will be
-    // shown or hidden.
-    window.set_display_state(
-      match (window.display_state(), workspace.is_displayed()) {
-        (DisplayState::Hidden | DisplayState::Hiding, true) => {
-          DisplayState::Showing
-        }
-        (DisplayState::Shown | DisplayState::Showing, false) => {
-          DisplayState::Hiding
-        }
-        _ => window.display_state(),
-      },
-    );
+      window.set_display_state(
+        match (window.display_state(), workspace.is_displayed()) {
+          (DisplayState::Hidden | DisplayState::Hiding, true) => {
+            DisplayState::Showing
+          }
+          (DisplayState::Shown | DisplayState::Showing, false) => {
+            DisplayState::Hiding
+          }
+          _ => window.display_state(),
+        },
+      );
 
-    let is_visible = matches!(
-      window.display_state(),
-      DisplayState::Showing | DisplayState::Shown
-    );
-
-    if let Err(err) =
-      reposition_window(window, *hide_corner, &z_order, is_visible, config)
-    {
-      tracing::warn!("Failed to set window position: {}", err);
-    }
-
-    // Whether the window is either transitioning to or from fullscreen.
-    // TODO: This check can be improved since `prev_state` can be
-    // fullscreen without it needing to be marked as not fullscreen.
-    #[cfg(target_os = "windows")]
-    {
-      let is_transitioning_fullscreen =
-        match (window.prev_state(), window.state()) {
-          (Some(_), WindowState::Fullscreen(s)) if !s.maximized => true,
-          (Some(WindowState::Fullscreen(_)), _) => true,
-          _ => false,
-        };
-
-      if is_transitioning_fullscreen {
-        if let Err(err) = window.native().mark_fullscreen(matches!(
-          window.state(),
-          WindowState::Fullscreen(_)
-        )) {
-          tracing::warn!("Failed to mark window as fullscreen: {}", err);
-        }
+      #[cfg(target_os = "macos")]
+      if prev_display_state != window.display_state() {
+        has_hiding_transition |=
+          matches!(window.display_state(), DisplayState::Hiding);
+        has_showing_transition |=
+          matches!(window.display_state(), DisplayState::Showing);
       }
-    }
 
-    // Skip setting taskbar visibility if the window is hidden (has no
-    // effect). Since cloaked windows are normally always visible in the
-    // taskbar, we only need to set visibility if `show_all_in_taskbar` is
-    // `false`.
-    #[cfg(target_os = "windows")]
-    if config.value.general.hide_method == HideMethod::Cloak
-      && !config.value.general.show_all_in_taskbar
-      && matches!(
+      let is_visible = matches!(
         window.display_state(),
-        DisplayState::Showing | DisplayState::Hiding
-      )
-    {
-      if let Err(err) = window.native().set_taskbar_visibility(is_visible)
-      {
-        tracing::warn!("Failed to set taskbar visibility: {}", err);
+        DisplayState::Showing | DisplayState::Shown
+      );
+
+      if let Err(err) = reposition_window(
+        window,
+        *hide_corner,
+        &z_order,
+        is_visible,
+        config,
+      ) {
+        tracing::warn!("Failed to set window position: {}", err);
       }
+
+      fixed_size_changed |=
+        previous_fixed_size != window.native_properties().fixed_size;
+
+      // Destroy overlay for windows transitioning to hidden. Overlays
+      // for visible windows are (re)created by `apply_window_effects`.
+      #[cfg(target_os = "macos")]
+      if !is_visible {
+        macos_remove_border(window.native().id());
+      }
+
+      // Whether the window is either transitioning to or from fullscreen.
+      // TODO: This check can be improved since `prev_state` can be
+      // fullscreen without it needing to be marked as not fullscreen.
+      #[cfg(target_os = "windows")]
+      {
+        let is_transitioning_fullscreen =
+          match (window.prev_state(), window.state()) {
+            (Some(_), WindowState::Fullscreen(s)) if !s.maximized => true,
+            (Some(WindowState::Fullscreen(_)), _) => true,
+            _ => false,
+          };
+
+        if is_transitioning_fullscreen {
+          if let Err(err) = window.native().mark_fullscreen(matches!(
+            window.state(),
+            WindowState::Fullscreen(_)
+          )) {
+            tracing::warn!("Failed to mark window as fullscreen: {}", err);
+          }
+        }
+      }
+
+      // Skip setting taskbar visibility if the window is hidden (has no
+      // effect). Since cloaked windows are normally always visible in the
+      // taskbar, we only need to set visibility if `show_all_in_taskbar`
+      // is `false`.
+      #[cfg(target_os = "windows")]
+      if config.value.general.hide_method == HideMethod::Cloak
+        && !config.value.general.show_all_in_taskbar
+        && matches!(
+          window.display_state(),
+          DisplayState::Showing | DisplayState::Hiding
+        )
+      {
+        if let Err(err) =
+          window.native().set_taskbar_visibility(is_visible)
+        {
+          tracing::warn!("Failed to set taskbar visibility: {}", err);
+        }
+      }
+    }
+
+    if !fixed_size_changed {
+      break;
+    }
+  }
+
+  #[cfg(target_os = "macos")]
+  if has_hiding_transition || has_showing_transition {
+    for managed_window in state.windows() {
+      let window_visible = matches!(
+        managed_window.display_state(),
+        DisplayState::Showing | DisplayState::Shown
+      );
+
+      if !window_visible {
+        macos_remove_border(managed_window.native().id());
+      }
+    }
+
+    if has_showing_transition {
+      state.pending_sync.queue_all_effects_update();
     }
   }
 
   Ok(())
 }
 
+#[allow(clippy::too_many_lines)]
 fn reposition_window(
   window: &WindowContainer,
   hide_corner: HideCorner,
@@ -374,21 +466,124 @@ fn reposition_window(
     // Even though the window size is unchanged, `NativeWindow::set_frame`
     // is used instead of `NativeWindow::reposition` because the latter
     // resulted in occasional incorrect positionings on macOS.
-    window.native().set_frame(&Rect::from_xy(
-      position_x,
-      position_y,
-      frame.width(),
-      frame.height(),
-    ))?;
+    let hidden_rect =
+      Rect::from_xy(position_x, position_y, frame.width(), frame.height());
+
+    window.native().set_frame(&hidden_rect)?;
+
+    #[cfg(target_os = "macos")]
+    macos_update_border_position(window.native().id(), &hidden_rect);
 
     return Ok(());
   }
 
   if window.active_drag().is_some() {
     window.native().resize(rect.width(), rect.height())?;
+
+    #[cfg(target_os = "macos")]
+    macos_update_border_position(
+      window.native().id(),
+      &window.native().frame()?,
+    );
   } else {
     #[cfg(target_os = "macos")]
-    window.native().set_frame(&rect)?;
+    {
+      // Exit native macOS fullscreen if the window is natively maximized
+      // but shouldn't be (e.g. transitioning to tiling/floating).
+      let should_unmaximize = match &window.state() {
+        WindowState::Fullscreen(fs) => {
+          !fs.maximized && window.native().is_maximized()?
+        }
+        _ => window.native().is_maximized()?,
+      };
+
+      if should_unmaximize {
+        if let Err(err) = window.native().unmaximize() {
+          tracing::warn!("Failed to exit native fullscreen: {}", err);
+        }
+      }
+
+      // Enter native macOS fullscreen if maximized fullscreen is
+      // requested. Skip `set_frame` since macOS manages the window
+      // geometry in native fullscreen.
+      if matches!(
+        &window.state(),
+        WindowState::Fullscreen(fs) if fs.maximized
+      ) {
+        if !window.native().is_maximized()? {
+          if let Err(err) = window.native().maximize() {
+            tracing::warn!("Failed to enter native fullscreen: {}", err);
+          }
+        }
+      } else {
+        // When there's a mismatch between the DPI of the monitor and the
+        // window, the first `set_frame` often fails or mis-sizes during
+        // cross-DPI transitions. Re-apply after a short delay to allow
+        // macOS to commit the screen association change.
+        let monitor_bounds = window
+          .monitor()
+          .context("No monitor.")?
+          .native_properties()
+          .working_area;
+        // Hidden corner placement is handled above. Only visible frames
+        // are contained; otherwise hiding would expose the window again.
+        let frame_result = if is_visible {
+          window.native().set_frame_within(
+            &rect,
+            &monitor_bounds,
+            window.has_pending_dpi_adjustment(),
+          )
+        } else {
+          window.native().set_frame(&rect)
+        };
+
+        if is_visible
+          && window.state() == WindowState::Tiling
+          && !window.has_pending_dpi_adjustment()
+        {
+          let properties = window.native_properties();
+          let requested_size = (rect.width(), rect.height());
+          if properties.fixed_size_probe != Some(requested_size) {
+            // Drop the native-window borrow before updating its cached
+            // properties (both live in the same RefCell).
+            let detected_size = window
+              .native()
+              .detect_fixed_size(&rect, properties.fixed_size);
+            match detected_size {
+              Ok(detected) => {
+                if detected != properties.fixed_size {
+                  tracing::info!("Detected fixed window dimensions: {detected:?} for {window}");
+                }
+                window.update_native_properties(|properties| {
+                  properties.fixed_size = detected;
+                  properties.fixed_size_probe = Some(requested_size);
+                });
+              }
+              Err(error) => {
+                tracing::debug!("Fixed-size detection skipped: {error}");
+              }
+            }
+          }
+        }
+        frame_result?;
+        // Detection may have restored the native size after probing.
+        let fitted_rect =
+          if is_visible && window.state() == WindowState::Tiling {
+            window
+              .native()
+              .reconcile_tiling_frame(&rect, &monitor_bounds)?
+          } else if is_visible {
+            window.native().constrain_to_bounds(&monitor_bounds)?
+          } else {
+            window.native().committed_frame()?
+          };
+        if is_visible && matches!(window.state(), WindowState::Floating(_))
+        {
+          window.set_floating_placement(fitted_rect.clone());
+        }
+        macos_update_border_position(window.native().id(), &fitted_rect);
+      }
+    }
 
     #[cfg(target_os = "windows")]
     {
@@ -445,13 +640,17 @@ fn reposition_window(
         _ => {
           swp_flags |= SWP_FRAMECHANGED;
 
+          // Capture whether a scale correction is needed *before* the
+          // move, while the window's DPI context still reflects its old
+          // monitor.
+          let needs_dpi_correction = needs_dpi_scale_correction(window);
+
           window.native().set_window_pos(z_order, &rect, swp_flags)?;
 
-          // When there's a mismatch between the DPI of the monitor and the
-          // window, the window might be sized incorrectly after the first
-          // move. If we set the position twice, inconsistencies after the
-          // first move are resolved.
-          if window.has_pending_dpi_adjustment() {
+          // A second `SetWindowPos`, issued after Windows has updated the
+          // window's DPI in response to the first, re-sizes it under the
+          // now-correct scale.
+          if needs_dpi_correction {
             window.native().set_window_pos(z_order, &rect, swp_flags)?;
           }
         }
@@ -469,6 +668,32 @@ fn reposition_window(
   }
 
   Ok(())
+}
+
+/// Whether a window needs a corrective second `SetWindowPos` to be sized
+/// at the right scale for the monitor it's being placed on.
+///
+/// A window whose DPI-awareness context still reflects a monitor other
+/// than its target is sized under the wrong scale by the first
+/// `SetWindowPos` (e.g. leaking onto the neighbouring monitor); a second
+/// call, once Windows has updated the window's DPI in response to the
+/// first, corrects it.
+///
+/// The mismatch is detected live by comparing the window's current DPI
+/// against its target monitor, so freshly-opened windows are caught too:
+/// the OS may spawn a window straight onto its target monitor, where the
+/// `has_pending_dpi_adjustment` hint (set only on a cross-monitor spawn)
+/// misses that the window's initial context carries the wrong DPI. That
+/// hint is still honoured as a fallback. A window already at the correct
+/// scale needs no second call.
+#[cfg(target_os = "windows")]
+fn needs_dpi_scale_correction(window: &WindowContainer) -> bool {
+  let window_dpi = window.native().dpi().ok();
+  let monitor_dpi = window.monitor().map(|m| m.native_properties().dpi);
+  let has_dpi_mismatch =
+    matches!((window_dpi, monitor_dpi), (Some(w), Some(m)) if w != m);
+
+  has_dpi_mismatch || window.has_pending_dpi_adjustment()
 }
 
 fn jump_cursor(
@@ -509,16 +734,22 @@ fn jump_cursor(
 }
 
 fn apply_window_effects(
-  // LINT: `window` is only used on Windows.
-  #[cfg_attr(not(target_os = "windows"), allow(unused_variables))]
+  // LINT: `window` is only used on Windows and macOS.
+  #[cfg_attr(
+    not(any(target_os = "windows", target_os = "macos")),
+    allow(unused_variables)
+  )]
   window: &WindowContainer,
   is_focused: bool,
   config: &UserConfig,
 ) {
   let window_effects = &config.value.window_effects;
 
-  // LINT: `effect_config` is only used on Windows.
-  #[cfg_attr(not(target_os = "windows"), allow(unused_variables))]
+  // LINT: `effect_config` is only used on Windows and macOS.
+  #[cfg_attr(
+    not(any(target_os = "windows", target_os = "macos")),
+    allow(unused_variables)
+  )]
   let effect_config = if is_focused {
     &window_effects.focused_window
   } else {
@@ -526,7 +757,7 @@ fn apply_window_effects(
   };
 
   // Skip if both focused + non-focused window effects are disabled.
-  #[cfg(target_os = "windows")]
+  #[cfg(any(target_os = "windows", target_os = "macos"))]
   if window_effects.focused_window.border.enabled
     || window_effects.other_windows.border.enabled
   {
@@ -616,4 +847,26 @@ fn apply_transparency_effect(
   };
 
   _ = window.native().set_transparency(transparency);
+}
+
+/// Applies a border color effect to a window on macOS.
+#[cfg(target_os = "macos")]
+fn apply_border_effect(
+  window: &WindowContainer,
+  effect_config: &WindowEffectConfig,
+) {
+  let is_visible = matches!(
+    window.display_state(),
+    DisplayState::Showing | DisplayState::Shown
+  ) && !matches!(window.state(), WindowState::Minimized);
+
+  let border_color = if effect_config.border.enabled && is_visible {
+    Some(&effect_config.border.color)
+  } else {
+    None
+  };
+
+  if let Err(err) = window.native().set_border_color(border_color) {
+    tracing::warn!("Failed to set window border color: {}", err);
+  }
 }

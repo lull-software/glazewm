@@ -6,17 +6,20 @@ use wm_common::{
 #[cfg(target_os = "windows")]
 use wm_platform::NativeWindowWindowsExt;
 #[cfg(target_os = "macos")]
-use wm_platform::{LengthValue, MouseButton, RectDelta};
-use wm_platform::{NativeWindow, Rect};
+use wm_platform::{
+  macos_update_border_position, MouseButton, NativeWindowExtMacOs,
+  RectDelta,
+};
+use wm_platform::{LengthValue, NativeWindow, Rect};
 
 use crate::{
   commands::{
     container::{flatten_split_container, move_container_within_tree},
-    window::update_window_state,
+    window::{set_window_size, update_window_state},
   },
   events::handle_window_moved_or_resized_end,
   models::{Monitor, NonTilingWindow, WindowContainer},
-  traits::{CommonGetters, WindowGetters},
+  traits::{CommonGetters, PositionGetters, WindowGetters},
   user_config::UserConfig,
   wm_state::WmState,
 };
@@ -37,11 +40,85 @@ pub fn handle_window_moved_or_resized(
 
   if let Some(window) = found_window {
     let old_frame_position = window.native_properties().frame;
+    #[cfg(target_os = "windows")]
     let frame_position = try_warn!(window.native().frame());
+    #[cfg(target_os = "macos")]
+    let mut frame_position = try_warn!(window.native().committed_frame());
+    #[cfg(target_os = "macos")]
+    let is_programmatic =
+      window.native().is_programmatic_frame(&frame_position);
 
+    // A live resize first reports the unchanged frame, which matches our
+    // last write. Mouse state, not the frame, identifies user geometry.
+    #[cfg(target_os = "macos")]
+    let is_left_mouse_down =
+      state.dispatcher.is_mouse_down(&MouseButton::Left);
+
+    #[cfg(target_os = "macos")]
+    {
+      if is_left_mouse_down {
+        window.native().cancel_pending_frame_retry();
+      }
+      // Geometry must reach the overlay even when no layout sync is
+      // queued, including duplicate events and active floating drags.
+      macos_update_border_position(window.native().id(), &frame_position);
+    }
+
+    let old_is_maximized = window.native_properties().is_maximized;
+    let is_maximized = try_warn!(window.native().is_maximized());
+
+    // A pane change or display transition can change an application's
+    // constraints. A genuinely accepted new size invalidates the cached
+    // fixed dimension; native fullscreen geometry is not such evidence.
+    let can_invalidate_fixed_size = !is_maximized
+      && matches!(
+        window.state(),
+        WindowState::Tiling | WindowState::Floating(_)
+      );
+    let mut fixed_size_changed = false;
     window.update_native_properties(|properties| {
+      if can_invalidate_fixed_size {
+        if properties
+          .fixed_size
+          .width
+          .is_some_and(|width| (width - frame_position.width()).abs() > 1)
+        {
+          properties.fixed_size.width = None;
+          fixed_size_changed = true;
+        }
+        if properties.fixed_size.height.is_some_and(|height| {
+          (height - frame_position.height()).abs() > 1
+        }) {
+          properties.fixed_size.height = None;
+          fixed_size_changed = true;
+        }
+        if minimum_is_stale(
+          properties.fixed_size.minimum_width,
+          frame_position.width(),
+          properties.fixed_size_probe.map(|size| size.0),
+        ) {
+          properties.fixed_size.minimum_width = None;
+          fixed_size_changed = true;
+        }
+        if minimum_is_stale(
+          properties.fixed_size.minimum_height,
+          frame_position.height(),
+          properties.fixed_size_probe.map(|size| size.1),
+        ) {
+          properties.fixed_size.minimum_height = None;
+          fixed_size_changed = true;
+        }
+        if fixed_size_changed {
+          properties.fixed_size_probe = None;
+        }
+      }
       properties.frame = frame_position.clone();
     });
+    if fixed_size_changed && window.state() == WindowState::Tiling {
+      state
+        .pending_sync
+        .queue_container_to_redraw(window.parent().context("No parent.")?);
+    }
 
     // Handle windows that are actively being dragged.
     if !state.is_paused && window.active_drag().is_some() {
@@ -73,8 +150,44 @@ pub fn handle_window_moved_or_resized(
       return update_drag_state(&window, &frame_position, state, config);
     }
 
-    let old_is_maximized = window.native_properties().is_maximized;
-    let is_maximized = try_warn!(window.native().is_maximized());
+    // An app can commit a minimum size or move itself after our initial
+    // write and after the DPI retry. Keep windows on their assigned
+    // monitor without inferring ownership from the overflowing frame.
+    #[cfg(target_os = "macos")]
+    if !state.is_paused
+      && !is_maximized
+      && matches!(
+        window.state(),
+        WindowState::Tiling | WindowState::Floating(_)
+      )
+      && window.active_drag().is_none()
+      && window
+        .workspace()
+        .is_some_and(|workspace| workspace.is_displayed())
+      && matches!(
+        window.display_state(),
+        DisplayState::Shown | DisplayState::Showing
+      )
+      && !is_left_mouse_down
+    {
+      let bounds = window
+        .monitor()
+        .context("No monitor.")?
+        .native_properties()
+        .working_area;
+      frame_position = if window.state() == WindowState::Tiling {
+        let target = window
+          .to_rect()?
+          .apply_delta(&window.total_border_delta()?, None);
+        try_warn!(window.native().reconcile_tiling_frame(&target, &bounds))
+      } else {
+        try_warn!(window.native().constrain_to_bounds(&bounds))
+      };
+      window.update_native_properties(|properties| {
+        properties.frame = frame_position.clone();
+      });
+      macos_update_border_position(window.native().id(), &frame_position);
+    }
 
     // Ignore duplicate move/resize events. Window position changes can
     // trigger multiple events. For example, restoring from maximized can
@@ -143,7 +256,11 @@ pub fn handle_window_moved_or_resized(
         //  2. No other window is being dragged.
         //  3. Left-click is down.
         //  4. The cursor is within 40px margin around the window's frame.
-        if is_valid_state && !is_dragging_other_window && is_left_click {
+        if is_valid_state
+          && !is_dragging_other_window
+          && is_left_click
+          && !is_programmatic
+        {
           // The window frame can lag behind the cursor when moving or
           // resizing quickly, so allow for a bit of leeway.
           let frame_to_check = frame_position.apply_delta(
@@ -350,7 +467,35 @@ pub fn handle_window_moved_or_resized(
           )?;
         }
       }
-      _ => {}
+      _ => {
+        // A tiling window changed size without us commanding it. The
+        // usual cause is an app resizing itself in response to
+        // `WM_DPICHANGED` after we moved it onto a monitor with a
+        // different DPI: it snaps to its old size scaled by the DPI
+        // ratio, overriding the frame we set and overflowing its tile
+        // onto the neighbouring monitor. This arrives after our
+        // `SetWindowPos`, so the size can only be reasserted here, once
+        // the DPI change has settled.
+        //
+        // Act only while a DPI adjustment is pending and only when the
+        // frame's *size* diverges from the window's computed rect: a
+        // cross-workspace move first emits position-only echoes (from
+        // re-tiling) whose size already matches, and consuming the flag
+        // on those would leave nothing to correct the later self-resize.
+        // Reasserting via a redraw and clearing the flag on the real
+        // divergence fixes the leak while firing at most once per DPI
+        // transition, so it can't feed back into a redraw loop.
+        if window.has_pending_dpi_adjustment() {
+          let target = window
+            .to_rect()?
+            .apply_delta(&window.total_border_delta()?, None);
+
+          if size_diverged(&frame_position, &target) {
+            window.set_has_pending_dpi_adjustment(false);
+            state.pending_sync.queue_container_to_redraw(window.clone());
+          }
+        }
+      }
     }
   }
 
@@ -369,6 +514,16 @@ pub fn update_floating_window_position(
     "Updating floating window position: {}",
     window.as_window_container()?
   );
+
+  #[cfg(target_os = "macos")]
+  let frame_position = {
+    let bounds = nearest_monitor.native_properties().working_area;
+    if state.is_paused || bounds.contains_rect(&frame_position) {
+      frame_position
+    } else {
+      window.native().constrain_to_bounds(&bounds)?
+    }
+  };
 
   // Update state with the new location of the floating window.
   window.set_floating_placement(frame_position);
@@ -442,6 +597,16 @@ fn update_drag_state(
     is_move
   };
 
+  // Resize tiling siblings live instead of only on release.
+  if !is_move && window.state() == WindowState::Tiling {
+    set_window_size(
+      window.clone(),
+      Some(LengthValue::from_px(frame_position.width())),
+      Some(LengthValue::from_px(frame_position.height())),
+      state,
+    )?;
+  }
+
   // Transition window to be floating while it's being dragged, but only
   // after it has been moved at least 10px from its initial position. The
   // 10px threshold is to account for small movements that may be
@@ -512,6 +677,20 @@ fn update_drag_state(
   Ok(())
 }
 
+// A larger accepted size alone does not disprove a lower bound. Re-probe
+// only when the app also exceeded a tile we actually sized and probed.
+fn minimum_is_stale(
+  minimum: Option<i32>,
+  actual: i32,
+  requested: Option<i32>,
+) -> bool {
+  minimum.is_some_and(|minimum| {
+    actual < minimum - 1
+      || (actual > minimum + 1
+        && requested.is_some_and(|requested| actual > requested + 1))
+  })
+}
+
 /// Gets whether the window is in the corner of the monitor.
 fn is_in_corner(window_frame: &Rect, monitor_rect: &Rect) -> bool {
   // Visible portion of the window used when positioning windows in the
@@ -539,11 +718,37 @@ fn is_in_corner(window_frame: &Rect, monitor_rect: &Rect) -> bool {
   (is_left_corner || is_right_corner) && is_bottom_of_monitor
 }
 
+/// Gets whether a window's actual frame has diverged in *size* from the
+/// size we last commanded for it.
+///
+/// Used to distinguish an app resizing itself (e.g. after `WM_DPICHANGED`)
+/// from position-only echoes emitted while re-tiling, which keep the same
+/// size. Sub-tile differences from borders and shadows are ignored via a
+/// threshold; a DPI-scaled self-resize is off by the scale ratio, i.e.
+/// hundreds of pixels, so it clears the threshold comfortably.
+fn size_diverged(frame: &Rect, target: &Rect) -> bool {
+  const DIVERGENCE_THRESHOLD_PX: i32 = 50;
+
+  (frame.width() - target.width()).abs() > DIVERGENCE_THRESHOLD_PX
+    || (frame.height() - target.height()).abs() > DIVERGENCE_THRESHOLD_PX
+}
+
 #[cfg(test)]
 mod tests {
   use wm_platform::Rect;
 
-  use super::is_in_corner;
+  use super::{is_in_corner, minimum_is_stale, size_diverged};
+
+  #[test]
+  fn outlook_minimum_is_rechecked_when_the_app_outgrows_its_probed_tile() {
+    assert!(minimum_is_stale(Some(770), 860, Some(770)));
+    assert!(minimum_is_stale(Some(770), 700, Some(770)));
+    assert!(!minimum_is_stale(Some(860), 860, Some(770)));
+    assert!(!minimum_is_stale(Some(770), 1000, Some(1000)));
+    assert!(!minimum_is_stale(Some(770), 770, Some(500)));
+    assert!(!minimum_is_stale(Some(770), 860, None));
+    assert!(!minimum_is_stale(None, 860, Some(770)));
+  }
 
   #[test]
   fn matches_corner_positions() {
@@ -562,5 +767,31 @@ mod tests {
     let frame = Rect::from_xy(100, 100, 800, 600);
 
     assert!(!is_in_corner(&frame, &monitor));
+  }
+
+  #[test]
+  fn size_divergence_ignores_sub_tile_differences() {
+    let target = Rect::from_xy(0, 0, 1000, 800);
+
+    // Identical size does not diverge.
+    assert!(!size_diverged(&target, &target));
+
+    // Border/shadow-scale differences stay under the threshold, even at a
+    // shifted position.
+    let shifted = Rect::from_xy(500, 500, 1010, 790);
+    assert!(!size_diverged(&shifted, &target));
+  }
+
+  #[test]
+  fn size_divergence_detects_dpi_rescale() {
+    let target = Rect::from_xy(0, 0, 1000, 800);
+
+    // A 1.5x DPI self-resize is off by hundreds of pixels.
+    let rescaled = Rect::from_xy(0, 0, 1500, 1200);
+    assert!(size_diverged(&rescaled, &target));
+
+    // Divergence in a single dimension is enough.
+    let taller = Rect::from_xy(0, 0, 1000, 1200);
+    assert!(size_diverged(&taller, &target));
   }
 }
