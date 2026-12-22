@@ -150,6 +150,13 @@ unsafe extern "C" {
     dirty: *const c_void,
   ) -> i32;
 
+  /// Sets the window level of a `SkyLight` window.
+  pub(crate) fn SLSSetWindowLevel(
+    conn: SLSConnection,
+    wid: SLSWindow,
+    level: i32,
+  ) -> i32;
+
   /// Orders a `SkyLight` window relative to another window.
   pub(crate) fn SLSOrderWindow(
     conn: SLSConnection,

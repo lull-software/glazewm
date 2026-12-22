@@ -22,6 +22,11 @@ use crate::{
 
 const BORDER_WIDTH: f64 = 1.0;
 const BORDER_RADIUS: f64 = 17.0;
+/// Window level of the overlays, matching `kCGFloatingWindowLevel`.
+///
+/// Above normal windows, so that a click raising a window can't cover its
+/// border (seen as a flicker).
+const BORDER_WINDOW_LEVEL: i32 = 3;
 
 unsafe extern "C" {
   /// Creates a `CGPath` with rounded corners matching macOS native
@@ -353,6 +358,12 @@ impl SkyLightOverlay {
       SLSSetWindowTags(connection, wid, &raw const set_tags, 64);
       ffi::SLSClearWindowTags(connection, wid, &raw const clear_tags, 64);
     };
+
+    // SAFETY: `wid` is a live SkyLight window created above.
+    let status = unsafe {
+      ffi::SLSSetWindowLevel(connection, wid, BORDER_WINDOW_LEVEL)
+    };
+    ensure_sls_success("SLSSetWindowLevel", status)?;
 
     // Disable shadow — non-fatal, skip on failure.
     let shadow_status =
