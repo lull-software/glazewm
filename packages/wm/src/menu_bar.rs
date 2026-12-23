@@ -2,7 +2,10 @@ use wm_platform::{MenuBarItem, MenuBarItemStyle};
 
 use crate::{traits::CommonGetters, wm_state::WmState};
 
-/// Gets a menu bar item for each active workspace.
+/// Gets a menu bar item for each workspace that has windows.
+///
+/// The focused workspace is always included, even when empty, so that
+/// the menu bar shows where new windows will open.
 ///
 /// Returns items sorted by monitor from left-to-right, then by workspace
 /// order within each monitor. Each item's ID is the workspace name, and
@@ -13,6 +16,9 @@ pub fn menu_bar_workspaces(state: &WmState) -> Vec<MenuBarItem> {
   state
     .workspaces()
     .into_iter()
+    .filter(|workspace| {
+      workspace.has_children() || workspace.has_focus(None)
+    })
     .map(|workspace| {
       let config = workspace.config();
 
@@ -41,7 +47,7 @@ mod tests {
   use super::menu_bar_workspaces;
   use crate::{
     commands::container::{attach_container, set_focused_descendant},
-    models::{Monitor, Workspace},
+    models::{Monitor, TilingWindow, Workspace},
     wm_state::WmState,
   };
 
@@ -55,7 +61,7 @@ mod tests {
   }
 
   #[test]
-  fn lists_workspaces_by_monitor_with_focus_and_visibility_styles() {
+  fn lists_non_empty_and_focused_workspaces_by_monitor() {
     let state = WmState::new(
       Dispatcher::mock(),
       mpsc::unbounded_channel().0,
@@ -72,6 +78,7 @@ mod tests {
           .display_name("web".into())
           .call(),
         Workspace::mock().name("5".into()).call(),
+        Workspace::mock().name("6".into()).call(),
       ])
       .call();
 
@@ -80,6 +87,7 @@ mod tests {
       .workspaces(vec![
         Workspace::mock().name("1".into()).call(),
         focused_workspace.clone(),
+        Workspace::mock().name("3".into()).call(),
       ])
       .call();
 
@@ -92,6 +100,18 @@ mod tests {
       .unwrap();
     }
 
+    // Workspaces "2", "5" and "3" get a window. Workspaces "6" and "1"
+    // stay empty, and "4" is empty but focused.
+    for name in ["2", "5", "3"] {
+      let workspace = state.workspace_by_name(name).unwrap();
+      attach_container(
+        &TilingWindow::mock().call().into(),
+        &workspace.into(),
+        None,
+      )
+      .unwrap();
+    }
+
     set_focused_descendant(&focused_workspace.into(), None);
 
     assert_eq!(
@@ -99,8 +119,8 @@ mod tests {
       vec![
         item("2", "web", MenuBarItemStyle::Normal),
         item("5", "5", MenuBarItemStyle::Dimmed),
-        item("1", "1", MenuBarItemStyle::Dimmed),
         item("4", "4", MenuBarItemStyle::Emphasized),
+        item("3", "3", MenuBarItemStyle::Dimmed),
       ]
     );
   }
