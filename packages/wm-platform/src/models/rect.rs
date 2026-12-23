@@ -225,10 +225,15 @@ impl Rect {
     }
   }
 
+  /// Gets whether the point is within this rect.
+  ///
+  /// The right and bottom edges are exclusive, since they're the left and
+  /// top edges of an adjacent rect. For example, a point on the boundary
+  /// between two side-by-side monitors is only within the right monitor.
   #[must_use]
   pub fn contains_point(&self, point: &Point) -> bool {
-    let is_in_x = point.x >= self.left && point.x <= self.right;
-    let is_in_y = point.y >= self.top && point.y <= self.bottom;
+    let is_in_x = point.x >= self.left && point.x < self.right;
+    let is_in_y = point.y >= self.top && point.y < self.bottom;
     is_in_x && is_in_y
   }
 
