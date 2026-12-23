@@ -25,7 +25,7 @@ const BORDER_RADIUS: f64 = 17.0;
 /// Window level of the overlays, matching `kCGFloatingWindowLevel`.
 ///
 /// Above normal windows, so that a click raising a window can't cover its
-/// border (seen as a flicker).
+/// border until the next restack (seen as a flicker).
 const BORDER_WINDOW_LEVEL: i32 = 3;
 
 unsafe extern "C" {
@@ -133,6 +133,26 @@ pub(crate) fn follow_drag_border() {
   if let Err(error) = manager.update_position(window_id, &frame) {
     tracing::debug!("Failed to follow drag with border: {error}");
   }
+  // Clicking the window to drag it raises it above its overlay.
+  manager.restack(window_id);
+}
+
+/// Orders every border overlay directly above its target window.
+///
+/// Clicking a window or activating its application raises the window
+/// above its overlay, which hides the border behind the window's shadow.
+pub(crate) fn restack_borders() -> crate::Result<()> {
+  let manager = BORDER_OVERLAY_MANAGER.lock().map_err(|_| {
+    crate::Error::Platform(
+      "Border overlay manager lock poisoned.".to_string(),
+    )
+  })?;
+
+  for window_id in manager.overlays.keys() {
+    manager.restack(*window_id);
+  }
+
+  Ok(())
 }
 
 /// Removes an overlay even when another border update is in flight.
@@ -226,6 +246,18 @@ impl BorderOverlayManager {
     }
 
     Ok(())
+  }
+
+  /// Orders the overlay for a target window directly above it.
+  ///
+  /// Failures are logged, since the target may have closed since its
+  /// last event.
+  fn restack(&self, window_id: WindowId) {
+    if let Some(overlay) = self.overlays.get(&window_id) {
+      if let Err(error) = overlay.backend.order(window_id.0) {
+        tracing::debug!("Failed to restack border overlay: {error}");
+      }
+    }
   }
 
   /// Removes and drops the overlay for a target window.

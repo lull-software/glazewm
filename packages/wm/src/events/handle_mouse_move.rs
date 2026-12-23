@@ -2,7 +2,10 @@ use anyhow::Context;
 #[cfg(target_os = "macos")]
 use wm_common::try_warn;
 #[cfg(target_os = "macos")]
-use wm_platform::{macos_update_border_position, NativeWindowExtMacOs};
+use wm_platform::{
+  macos_restack_borders, macos_update_border_position,
+  NativeWindowExtMacOs,
+};
 use wm_platform::{MouseButton, MouseEvent};
 
 use crate::{
@@ -36,6 +39,9 @@ pub fn handle_mouse_move(
   #[cfg(target_os = "macos")]
   if let MouseEvent::ButtonUp { button, .. } = event {
     if *button == MouseButton::Left {
+      // The click raised the window under the cursor above its border.
+      macos_restack_borders();
+
       let active_drag_windows = state
         .windows()
         .into_iter()

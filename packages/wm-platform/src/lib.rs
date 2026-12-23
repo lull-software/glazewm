@@ -74,6 +74,17 @@ pub fn macos_set_drag_border_window(
   );
 }
 
+/// Orders every border overlay directly above its window.
+///
+/// Call after anything that can raise a window, such as a click or an
+/// application activation, since that hides the border behind it.
+#[cfg(target_os = "macos")]
+pub fn macos_restack_borders() {
+  if let Err(error) = platform_impl::restack_borders() {
+    tracing::warn!("Failed to restack border overlays: {error}");
+  }
+}
+
 /// Removes the border overlay for a managed window.
 #[cfg(target_os = "macos")]
 pub fn macos_remove_border(window_id: WindowId) {
