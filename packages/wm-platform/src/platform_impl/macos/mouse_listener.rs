@@ -4,20 +4,18 @@ use std::{
   time::{Duration, Instant},
 };
 
-use objc2_core_foundation::{
-  kCFRunLoopCommonModes, CFMachPort, CFRetained, CFRunLoop,
-};
+use objc2_core_foundation::{CFMachPort, CFRetained};
 use objc2_core_graphics::{
   CGEvent, CGEventField, CGEventMask, CGEventTapLocation,
   CGEventTapOptions, CGEventTapPlacement, CGEventTapProxy, CGEventType,
 };
 use tokio::sync::mpsc;
 
-use super::event_tap::EventTapHandle;
+use super::event_tap::{EventTapHandle, TapThread};
 use crate::{
   mouse_listener::MouseEventKind,
   platform_event::{MouseButton, MouseEvent, PressedButtons},
-  Dispatcher, Error, Point, ThreadBound, WindowId,
+  Dispatcher, Error, Point, WindowId,
 };
 
 /// Data shared with the `CGEventTap` callback.
@@ -57,11 +55,10 @@ impl CallbackData {
 /// Platform-specific implementation of [`MouseListener`].
 #[derive(Debug)]
 pub(crate) struct MouseListener {
-  dispatcher: Dispatcher,
   event_tx: mpsc::UnboundedSender<MouseEvent>,
 
-  /// Mach port for the created `CGEventTap`.
-  tap_port: Option<ThreadBound<CFRetained<CFMachPort>>>,
+  /// Thread servicing the `CGEventTap`.
+  tap_thread: Option<TapThread>,
 
   /// Pointer to [`CallbackData`], used by the `CGEventTap` callback.
   callback_data_ptr: Option<usize>,
@@ -72,41 +69,23 @@ impl MouseListener {
   pub(crate) fn new(
     enabled_events: &[MouseEventKind],
     event_tx: mpsc::UnboundedSender<MouseEvent>,
-    dispatcher: &Dispatcher,
+    _dispatcher: &Dispatcher,
   ) -> crate::Result<Self> {
-    let callback_data_ptr = {
-      let data =
-        Box::new(CallbackData::new(event_tx.clone(), enabled_events));
-      Box::into_raw(data) as usize
-    };
-
-    let tap_port = dispatcher
-      .dispatch_sync(|| {
-        Self::create_event_tap(
-          enabled_events,
-          callback_data_ptr,
-          dispatcher,
-        )
-      })
-      .flatten()
-      .inspect_err(|_| {
-        // Clean up the callback data if event tap creation fails.
-        let _ =
-          unsafe { Box::from_raw(callback_data_ptr as *mut CallbackData) };
-      })?;
-
-    Ok(Self {
-      tap_port: Some(tap_port),
-      callback_data_ptr: Some(callback_data_ptr),
-      dispatcher: dispatcher.clone(),
+    let mut listener = Self {
       event_tx,
-    })
+      tap_thread: None,
+      callback_data_ptr: None,
+    };
+    listener.set_enabled_events(enabled_events)?;
+
+    Ok(listener)
   }
 
   /// Implements [`MouseListener::enable`].
+  #[allow(clippy::unnecessary_wraps)]
   pub(crate) fn enable(&mut self, enabled: bool) -> crate::Result<()> {
-    if let Some(tap_port) = &self.tap_port {
-      tap_port.with(|tap| CGEvent::tap_enable(tap, enabled))?;
+    if let Some(tap_thread) = &self.tap_thread {
+      tap_thread.set_enabled(enabled);
     }
 
     Ok(())
@@ -125,35 +104,28 @@ impl MouseListener {
       Box::into_raw(data) as usize
     };
 
-    let tap_port = self
-      .dispatcher
-      .dispatch_sync(|| {
-        Self::create_event_tap(
-          enabled_events,
-          callback_data_ptr,
-          &self.dispatcher,
-        )
-      })
-      .flatten()
-      .inspect_err(|_| {
-        // Clean up the callback data if event tap creation fails.
-        let _ =
-          unsafe { Box::from_raw(callback_data_ptr as *mut CallbackData) };
-      })?;
+    let mask = Self::event_mask_from_enabled(enabled_events);
+    let tap_thread = TapThread::spawn("glazewm-mouse-tap", move || {
+      Self::create_event_tap(mask, callback_data_ptr)
+    })
+    .inspect_err(|_| {
+      // Clean up the callback data if event tap creation fails.
+      let _ =
+        unsafe { Box::from_raw(callback_data_ptr as *mut CallbackData) };
+    })?;
 
     self.callback_data_ptr = Some(callback_data_ptr);
-    self.tap_port = Some(tap_port);
+    self.tap_thread = Some(tap_thread);
 
     Ok(())
   }
 
   /// Implements [`MouseListener::terminate`].
+  #[allow(clippy::unnecessary_wraps)]
   pub(crate) fn terminate(&mut self) -> crate::Result<()> {
-    if let Some(tap) = self.tap_port.take() {
-      // Invalidate the tap to stop it from receiving events. This also
-      // invalidates the run loop source.
-      // See: https://developer.apple.com/documentation/corefoundation/cfmachportinvalidate(_:)
-      tap.with(|tap| CFMachPort::invalidate(tap))?;
+    // Stop the tap before freeing the callback data it uses.
+    if let Some(mut tap_thread) = self.tap_thread.take() {
+      tap_thread.stop();
     }
 
     // Clean up the callback data if it exists.
@@ -164,14 +136,11 @@ impl MouseListener {
     Ok(())
   }
 
-  /// Creates and registers a `CGEventTap` for mouse events.
+  /// Creates a `CGEventTap` for mouse events. Runs on the tap thread.
   fn create_event_tap(
-    enabled_events: &[MouseEventKind],
+    mask: CGEventMask,
     callback_data_ptr: usize,
-    dispatcher: &Dispatcher,
-  ) -> crate::Result<ThreadBound<CFRetained<CFMachPort>>> {
-    let mask = Self::event_mask_from_enabled(enabled_events);
-
+  ) -> crate::Result<CFRetained<CFMachPort>> {
     let tap_port = unsafe {
       CGEvent::tap_create(
         CGEventTapLocation::AnnotatedSessionEventTap,
@@ -191,28 +160,13 @@ impl MouseListener {
       })
     }?;
 
-    // Make the event tap available to its callback before registering the
-    // run loop source, which is when callbacks can start being delivered.
+    // Make the event tap available to its callback before it is added to
+    // the run loop, which is when callbacks can start being delivered.
     let callback_data =
       unsafe { &mut *(callback_data_ptr as *mut CallbackData) };
-    callback_data.event_tap.set(&tap_port, dispatcher);
+    callback_data.event_tap.set(&tap_port);
 
-    let loop_source =
-      CFMachPort::new_run_loop_source(None, Some(&tap_port), 0)
-        .ok_or_else(|| {
-          Error::Platform("Failed to create loop source".to_string())
-        })?;
-
-    let current_loop = CFRunLoop::current().ok_or_else(|| {
-      Error::Platform("Failed to get current run loop".to_string())
-    })?;
-
-    current_loop
-      .add_source(Some(&loop_source), unsafe { kCFRunLoopCommonModes });
-
-    CGEvent::tap_enable(&tap_port, true);
-
-    Ok(ThreadBound::new(tap_port, dispatcher.clone()))
+    Ok(tap_port)
   }
 
   /// Gets the `CGEvent` mask for the enabled mouse events.
