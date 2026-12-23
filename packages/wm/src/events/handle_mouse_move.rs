@@ -71,6 +71,15 @@ pub fn handle_mouse_move(
     ..
   } = event
   {
+    #[cfg(target_os = "macos")]
+    if !state.is_focus_synced
+      && config.value.general.focus_follows_cursor
+      && !pressed_buttons.contains(&MouseButton::Left)
+      && !pressed_buttons.contains(&MouseButton::Right)
+    {
+      recheck_focus_sync(state);
+    }
+
     // Ignore event if left/right-click is down. Otherwise, this causes
     // focus to jitter when a window is being resized by its drag
     // handles. Also ignore if the OS focused window isn't the same as
@@ -134,4 +143,43 @@ pub fn handle_mouse_move(
   }
 
   Ok(())
+}
+
+/// Minimum time between OS focus queries while focus is not synced.
+#[cfg(target_os = "macos")]
+const FOCUS_SYNC_RECHECK_INTERVAL: std::time::Duration =
+  std::time::Duration::from_millis(300);
+
+/// Re-reads the OS focused window to recover a lost focus sync.
+///
+/// Focusing a window the WM doesn't manage (e.g. a Raycast or Spotlight
+/// panel) clears the sync. Closing such a panel often hands focus back
+/// without a focus event, because the previously active application never
+/// stopped being active. Without this check, focus follows cursor stays
+/// off until the next focus event.
+#[cfg(target_os = "macos")]
+fn recheck_focus_sync(state: &mut WmState) {
+  if state
+    .focus_sync_checked_at
+    .is_some_and(|time| time.elapsed() < FOCUS_SYNC_RECHECK_INTERVAL)
+  {
+    return;
+  }
+
+  state.focus_sync_checked_at = Some(std::time::Instant::now());
+
+  let (Ok(os_focused), Some(focused_container)) =
+    (state.dispatcher.focused_window(), state.focused_container())
+  else {
+    return;
+  };
+
+  state.is_focus_synced = match focused_container.as_window_container() {
+    Ok(window) => *window.native() == os_focused,
+    _ => os_focused.is_desktop_window().unwrap_or(false),
+  };
+
+  if state.is_focus_synced {
+    tracing::debug!("Recovered focus sync from the OS focused window.");
+  }
 }

@@ -67,6 +67,11 @@ pub struct WmState {
   /// Whether the OS focused window is the same as the WM focused window.
   pub is_focus_synced: bool,
 
+  /// When the OS focused window was last queried to recover a lost focus
+  /// sync. Throttles the check on mouse moves.
+  #[cfg(target_os = "macos")]
+  pub focus_sync_checked_at: Option<Instant>,
+
   /// Whether the initial state has been populated.
   has_initialized: bool,
 
@@ -98,6 +103,8 @@ impl WmState {
       ignored_windows: Vec::new(),
       is_paused: false,
       is_focus_synced: false,
+      #[cfg(target_os = "macos")]
+      focus_sync_checked_at: None,
       has_initialized: false,
       event_tx,
       exit_tx,
