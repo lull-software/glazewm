@@ -1,16 +1,14 @@
 use std::{os::raw::c_void, ptr::NonNull};
 
-use objc2_core_foundation::{
-  kCFRunLoopCommonModes, CFMachPort, CFRetained, CFRunLoop,
-};
+use objc2_core_foundation::{CFMachPort, CFRetained};
 use objc2_core_graphics::{
   CGEvent, CGEventField, CGEventFlags, CGEventMask, CGEventTapLocation,
   CGEventTapOptions, CGEventTapPlacement, CGEventTapProxy, CGEventType,
 };
 use tokio::sync::mpsc;
 
-use super::event_tap::EventTapHandle;
-use crate::{Dispatcher, Error, Key, KeyCode, ThreadBound};
+use super::event_tap::{EventTapHandle, TapThread};
+use crate::{Dispatcher, Error, Key, KeyCode};
 
 /// A key event received from the keyboard hook.
 #[derive(Clone, Debug)]
@@ -74,8 +72,8 @@ struct CallbackData {
 /// A system-wide low-level keyboard hook.
 #[derive(Debug)]
 pub struct KeyboardHook {
-  /// Mach port for the created `CGEventTap`.
-  tap_port: Option<ThreadBound<CFRetained<CFMachPort>>>,
+  /// Thread servicing the `CGEventTap`.
+  tap_thread: Option<TapThread>,
 
   /// Pointer to [`CallbackData`], used by the `CGEventTap` callback.
   callback_ptr: Option<usize>,
@@ -89,7 +87,7 @@ impl KeyboardHook {
   pub fn new<F>(
     callback: F,
     tap_disabled_tx: mpsc::Sender<()>,
-    dispatcher: &Dispatcher,
+    _dispatcher: &Dispatcher,
   ) -> crate::Result<Self>
   where
     F: Fn(KeyEvent) -> bool + Send + Sync + 'static,
@@ -103,17 +101,16 @@ impl KeyboardHook {
       Box::into_raw(data) as usize
     };
 
-    let tap_port = dispatcher
-      .dispatch_sync(|| Self::create_event_tap(callback_ptr, dispatcher))
-      .flatten()
-      .inspect_err(|_| {
-        // Clean up the callback data if event tap creation fails.
-        let _ =
-          unsafe { Box::from_raw(callback_ptr as *mut CallbackData) };
-      })?;
+    let tap_thread = TapThread::spawn("glazewm-keyboard-tap", move || {
+      Self::create_event_tap(callback_ptr)
+    })
+    .inspect_err(|_| {
+      // Clean up the callback data if event tap creation fails.
+      let _ = unsafe { Box::from_raw(callback_ptr as *mut CallbackData) };
+    })?;
 
     Ok(Self {
-      tap_port: Some(tap_port),
+      tap_thread: Some(tap_thread),
       callback_ptr: Some(callback_ptr),
     })
   }
@@ -121,11 +118,9 @@ impl KeyboardHook {
   /// Terminates the keyboard hook by invalidating the event tap.
   #[allow(clippy::unnecessary_wraps)]
   pub fn terminate(&mut self) -> crate::Result<()> {
-    if let Some(tap) = self.tap_port.take() {
-      // Invalidate the event tap to stop it from receiving events. This
-      // also invalidates the run loop source.
-      // See: https://developer.apple.com/documentation/corefoundation/cfmachportinvalidate(_:)
-      let _ = tap.with(|tap| CFMachPort::invalidate(tap));
+    // Stop the tap before freeing the callback data it uses.
+    if let Some(mut tap_thread) = self.tap_thread.take() {
+      tap_thread.stop();
     }
 
     // Clean up the callback data if it exists.
@@ -136,11 +131,10 @@ impl KeyboardHook {
     Ok(())
   }
 
-  /// Creates a `CGEventTap` object.
+  /// Creates a `CGEventTap` object. Runs on the tap thread.
   fn create_event_tap(
     callback_ptr: usize,
-    dispatcher: &Dispatcher,
-  ) -> crate::Result<ThreadBound<CFRetained<CFMachPort>>> {
+  ) -> crate::Result<CFRetained<CFMachPort>> {
     let mask: CGEventMask = (1u64 << u64::from(CGEventType::KeyDown.0))
       | (1u64 << u64::from(CGEventType::KeyUp.0));
 
@@ -161,28 +155,13 @@ impl KeyboardHook {
       })
     }?;
 
-    // Make the event tap available to its callback before registering the
-    // run loop source, which is when callbacks can start being delivered.
+    // Make the event tap available to its callback before it is added to
+    // the run loop, which is when callbacks can start being delivered.
     let callback_data =
       unsafe { &mut *(callback_ptr as *mut CallbackData) };
-    callback_data.event_tap.set(&tap_port, dispatcher);
+    callback_data.event_tap.set(&tap_port);
 
-    let loop_source =
-      CFMachPort::new_run_loop_source(None, Some(&tap_port), 0)
-        .ok_or_else(|| {
-          Error::Platform("Failed to create loop source".to_string())
-        })?;
-
-    let current_loop = CFRunLoop::current().ok_or_else(|| {
-      Error::Platform("Failed to get current run loop".to_string())
-    })?;
-
-    current_loop
-      .add_source(Some(&loop_source), unsafe { kCFRunLoopCommonModes });
-
-    CGEvent::tap_enable(&tap_port, true);
-
-    Ok(ThreadBound::new(tap_port, dispatcher.clone()))
+    Ok(tap_port)
   }
 
   /// Callback function for keyboard events.

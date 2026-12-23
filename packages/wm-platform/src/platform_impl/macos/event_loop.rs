@@ -5,12 +5,22 @@ use std::sync::{
 
 use objc2::MainThreadMarker;
 use objc2_app_kit::{NSApplication, NSApplicationActivationPolicy};
+use objc2_application_services::{AXError, AXUIElement};
 use objc2_core_foundation::{
   kCFRunLoopDefaultMode, CFRetained, CFRunLoop, CFRunLoopSource,
   CFRunLoopSourceContext,
 };
 
 use crate::{DispatchFn, Dispatcher};
+
+/// Longest wait, in seconds, for an application to answer an
+/// accessibility request.
+///
+/// Accessibility calls run on the event loop thread. The system default
+/// let one call to a busy application (e.g. `DaVinci Resolve` during a
+/// drag) block that thread for over a second, and a burst of them for
+/// several seconds.
+const AX_MESSAGING_TIMEOUT_SECS: f32 = 0.5;
 
 /// Source for dispatching callbacks onto the event loop thread.
 #[derive(Clone)]
@@ -150,6 +160,17 @@ impl EventLoop {
     // run loop.
     let ns_app = NSApplication::sharedApplication(mtm);
     ns_app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
+
+    // Setting the timeout on the system-wide element applies it globally.
+    let ax_result = unsafe {
+      AXUIElement::new_system_wide()
+        .set_messaging_timeout(AX_MESSAGING_TIMEOUT_SECS)
+    };
+    if ax_result != AXError::Success {
+      tracing::warn!(
+        "Failed to set accessibility messaging timeout: {ax_result:?}"
+      );
+    }
 
     let (dispatch_tx, dispatch_rx) = mpsc::channel();
     let dispatch_rx_ptr =
