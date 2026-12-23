@@ -34,6 +34,9 @@ struct CallbackData {
   /// Whether `Move` events are forwarded. Drag events are always tapped
   /// to keep the dragged window's border in step.
   emit_moves: bool,
+
+  /// PID of this process, used to ignore self-posted events.
+  own_pid: i64,
 }
 
 impl CallbackData {
@@ -48,6 +51,7 @@ impl CallbackData {
       pressed_buttons: PressedButtons::default(),
       last_move_emission: None,
       emit_moves: enabled_events.contains(&MouseEventKind::Move),
+      own_pid: i64::from(std::process::id()),
     }
   }
 }
@@ -221,6 +225,19 @@ impl MouseListener {
     let data = unsafe { &mut *user_info.cast::<CallbackData>() };
 
     if data.event_tap.reenable_if_disabled(cg_event_type) {
+      return unsafe { cg_event.as_mut() };
+    }
+
+    // Ignore events posted by this process. Focusing a window posts a
+    // synthetic mouse down/up pair to make it the key window, and the
+    // tap sees the up event. Treating it as a real click would, for
+    // example, end an in-progress window drag.
+    let source_pid = CGEvent::integer_value_field(
+      Some(unsafe { cg_event.as_ref() }),
+      CGEventField::EventSourceUnixProcessID,
+    );
+
+    if source_pid == data.own_pid {
       return unsafe { cg_event.as_mut() };
     }
 
